@@ -1,7 +1,7 @@
 import math
 
 import torch
-from einops import einsum, reduce
+from einops import einsum, rearrange, reduce
 from torch import nn
 
 
@@ -104,3 +104,60 @@ class SwiGLU(nn.Module):
         gate = silu(self.w1(x))
         values = self.w3(x)
         return self.w2(gate * values)
+
+
+class RotaryPositionalEmbedding(nn.Module):
+    """Fixed RoPE rotations of adjacent Q/K coordinate pairs (0, 1), (2, 3), ...
+
+    Pair k at position p rotates by p * theta ** (-2*k/d_k).
+    The module is applied separately to Q and K; it does not rotate V or mask attention.
+    """
+
+    cos: torch.Tensor
+    sin: torch.Tensor
+
+    def __init__(
+        self,
+        theta: float,
+        d_k: int,
+        max_seq_len: int,
+        device: torch.device | None = None,
+    ) -> None:
+        super().__init__()
+        if d_k <= 0 or d_k % 2:
+            raise ValueError("d_k must be a positive even integer")
+        if not math.isfinite(theta) or theta <= 0:
+            raise ValueError("theta must be finite and positive")
+        if max_seq_len <= 0:
+            raise ValueError("max_seq_len must be positive")
+        self.theta = theta
+        self.d_k = d_k
+        self.max_seq_len = max_seq_len
+        frequencies = theta ** (-torch.arange(0, d_k, 2, device=device, dtype=torch.float32) / d_k)
+        positions = torch.arange(max_seq_len, device=device, dtype=torch.float32)
+        angles = einsum(positions, frequencies, "position, pair -> position pair")
+        # Buffers move with the module but are neither learned nor saved in checkpoints.
+        self.register_buffer("cos", angles.cos(), persistent=False)
+        self.register_buffer("sin", angles.sin(), persistent=False)
+
+    def forward(self, x: torch.Tensor, token_positions: torch.Tensor) -> torch.Tensor:
+        """Rotate (..., seq_len, d_k), preserving shape, dtype, and input gradients.
+
+        Positions must be integers in [0, max_seq_len), with shape (..., seq_len)
+        broadcastable to x.shape[:-1]. For (batch, heads, seq_len, d_k) input,
+        use (seq_len,) shared positions or (batch, 1, seq_len) per-example positions.
+        """
+        if x.ndim < 2 or x.shape[-1] != self.d_k:
+            raise ValueError("x must have shape (..., seq_len, d_k)")
+        if token_positions.dtype not in (torch.int32, torch.int64):
+            raise TypeError("token_positions must contain integer indices")
+        if ((token_positions < 0) | (token_positions >= self.max_seq_len)).any():
+            raise IndexError("token_positions must be in [0, max_seq_len)")
+        # Keep low-precision inputs' rotation arithmetic in FP32.
+        work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        pairs = rearrange(x.to(work_dtype), "... (pair coordinate) -> ... pair coordinate", coordinate=2)
+        cos = self.cos[token_positions].to(work_dtype)
+        sin = self.sin[token_positions].to(work_dtype)
+        first, second = pairs.unbind(dim=-1)
+        rotated = torch.stack((first * cos - second * sin, first * sin + second * cos), dim=-1)
+        return rearrange(rotated, "... pair coordinate -> ... (pair coordinate)").to(x.dtype)
