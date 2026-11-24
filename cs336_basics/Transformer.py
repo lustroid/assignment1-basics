@@ -161,3 +161,44 @@ class RotaryPositionalEmbedding(nn.Module):
         first, second = pairs.unbind(dim=-1)
         rotated = torch.stack((first * cos - second * sin, first * sin + second * cos), dim=-1)
         return rearrange(rotated, "... pair coordinate -> ... (pair coordinate)").to(x.dtype)
+
+
+def softmax(x: torch.Tensor, dim: int) -> torch.Tensor:
+    """Normalize along dim, subtracting the maximum to avoid exponential overflow."""
+    in_dtype = x.dtype
+    if in_dtype in (torch.float16, torch.bfloat16):
+        x = x.to(torch.float32)
+    shifted = x - x.amax(dim=dim, keepdim=True)
+    exps = shifted.exp()
+    return (exps / exps.sum(dim=dim, keepdim=True)).to(in_dtype)
+
+
+def scaled_dot_product_attention(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V.
+
+    Q: (..., queries, d_k), K: (..., keys, d_k), V: (..., keys, d_v).
+    Leading dimensions broadcast. A boolean mask broadcasts to (..., queries,
+    keys): True allows attention, False blocks it. Fully masked queries return
+    zeros. Causality is supplied through the mask, not inferred from shapes.
+    Low-precision inputs use FP32 arithmetic; output retains Q's dtype.
+    """
+    in_dtype = Q.dtype
+    work_dtype = torch.float32 if in_dtype in (torch.float16, torch.bfloat16) else in_dtype
+    q, k, v = (tensor.to(work_dtype) for tensor in (Q, K, V))
+    scores = einsum(q, k, "... query d_k, ... key d_k -> ... query key") / math.sqrt(Q.shape[-1])
+    if mask is not None:
+        if mask.dtype != torch.bool:
+            raise TypeError("Attention mask must be boolean (True allows attention)")
+        scores = scores.masked_fill(~mask, float("-inf"))
+        # An all-blocked row would otherwise evaluate -inf - (-inf) in softmax.
+        scores = scores.masked_fill(~mask.any(dim=-1, keepdim=True), 0.0)
+    weights = softmax(scores, dim=-1)
+    if mask is not None:
+        weights = weights.masked_fill(~mask, 0.0)
+    output = einsum(weights, v, "... query key, ... key d_v -> ... query d_v")
+    return output.to(in_dtype)
