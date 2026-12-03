@@ -1,6 +1,7 @@
 """Loss functions for language-model training."""
 
 import torch
+from einops import einsum, rearrange, reduce
 
 
 def cross_entropy(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -11,8 +12,11 @@ def cross_entropy(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     """
     if logits.dtype in (torch.float16, torch.bfloat16):
         logits = logits.to(torch.float32)
-    shifted = logits - logits.amax(dim=-1, keepdim=True)
-    target_logits = shifted.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1)
+    shifted_logits = logits - reduce(logits, "... vocab -> ... 1", "max")
+    target_indices = rearrange(targets, "... -> ... 1")
+    selected = shifted_logits.gather(dim=-1, index=target_indices)
+    target_logits = rearrange(selected, "... 1 -> ...")
     # -log(exp(target) / sum(exp(logits))) = log(sum(exp(logits))) - target.
-    log_partition = shifted.exp().sum(dim=-1).log()
-    return (log_partition - target_logits).mean()
+    # shifted.exp().sum(dim=-1).log()
+    log_partition = einsum(shifted_logits.exp(), "... vocab -> ...").log()
+    return reduce(log_partition - target_logits, "... ->", "mean")
